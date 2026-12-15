@@ -168,7 +168,10 @@ makes them awkward in tests and CI, where services ended up hand-rolling their
 own "try Keyring, then fall back to env" wrappers.
 
 The `Resolve` family does that centrally. Order is **environment first, then
-Keyring**, and an unconfigured or unreachable Keyring is not an error.
+Keyring**, and an unconfigured or unreachable Keyring is not an error when the
+value is in the environment. When it isn't, `Resolve` / `MustResolve` /
+`LookupErr` say why: not set anywhere, Keyring not configured, the token was
+rejected, or Keyring is down (see [Error Handling](#error-handling)).
 
 ### `keyring.Lookup(ctx, key) (string, bool)`
 
@@ -196,6 +199,24 @@ Port = keyring.ResolveOr(ctx, "PORT", "8000")
 ### `keyring.Resolve(ctx, key) (string, error)`
 
 Same resolution, but returns an error naming the key instead of panicking.
+
+### `keyring.LookupErr(ctx, key) (string, error)`
+
+Same as `Resolve` (the name pairs it with `Lookup`). The error wraps one cause:
+
+```go
+_, err := keyring.Resolve(ctx, "SNS_DB_DSN")
+switch {
+case errors.Is(err, keyring.ErrUnauthorized):
+    // token rejected: a cycled token changes the access key ID AND the secret
+case errors.Is(err, keyring.ErrUnavailable):
+    // Keyring unreachable or 5xx
+case errors.Is(err, keyring.ErrNotConfigured):
+    // not in env, and KEYRING_* unset or KEYRING_SOURCE=env
+case errors.Is(err, keyring.ErrNotFound):
+    // Keyring answered, but the token has no such secret
+}
+```
 
 ### `KEYRING_SOURCE=env`
 
@@ -286,9 +307,11 @@ All methods return typed sentinel errors that can be inspected with `errors.Is` 
 
 | Error                          | Meaning                                                    |
 | ------------------------------ | ---------------------------------------------------------- |
-| `keyring.ErrUnauthorized`      | Credentials are invalid or the token is inactive (401/403) |
-| `keyring.ErrUnavailable`       | The API could not be reached within the timeout            |
-| `keyring.ErrMalformedResponse` | The API returned an unexpected or unparseable body         |
+| `keyring.ErrUnauthorized`      | Credentials are invalid or the token is inactive (401/403). The message names only a prefix of the access key ID. A cycled token changes both the ID and the secret. |
+| `keyring.ErrUnavailable`       | The API could not be reached within the timeout, or answered 5xx |
+| `keyring.ErrMalformedResponse` | The API returned an unexpected or unparseable body (5xx also matches, for compatibility) |
+| `keyring.ErrNotFound`          | The key is in neither the environment nor the token's secrets |
+| `keyring.ErrNotConfigured`     | Resolve family only, alongside `ErrNotFound`: KEYRING_* unset or `KEYRING_SOURCE=env` |
 
 ```go
 secrets, err := client.Load(ctx)

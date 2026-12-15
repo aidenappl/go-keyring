@@ -59,9 +59,9 @@ Flat, single-package, package-per-file-by-concern. No `cmd/`, `internal/`, or `p
 |------|------|
 | `keyring.go` | The core client. `Client`, the `Option` functional options (`WithURL`, `WithCredentials`, `WithTimeout`), `New`, the wire types (`secret`, `secretsResponse`), `Load`/`MustLoad`, `InjectEnv`, `Get`/`MustGet`/`GetOr` (methods **and** package-level convenience functions). Also `maxResponseBytes`. |
 | `resolve.go` | The **Resolve family** (env-first, Keyring-second). `SourceEnvVar` (`KEYRING_SOURCE`), `EnvOnly`, `Lookup`, `Resolve`, `MustResolve`, `ResolveOr`. Added in commit `7e77249` "Add Resolve helpers: Keyring or environment". |
-| `errors.go` | The three sentinel errors: `ErrUnauthorized`, `ErrUnavailable`, `ErrMalformedResponse`. |
+| `errors.go` | The sentinel errors: `ErrUnauthorized`, `ErrUnavailable`, `ErrMalformedResponse`, `ErrNotFound`, `ErrNotConfigured`. |
 | `resolve_test.go` | Unit tests for the Resolve family (standard `testing`, `t.Setenv`, no testify). |
-| `keyring_test.go` | Unit tests for the core client — `Load`/`New`/`InjectEnv` exercised against an `httptest.Server`: happy path, HTTP Basic header, 401/403 → `ErrUnauthorized`, network/timeout → `ErrUnavailable`, non-2xx / unparseable body → `ErrMalformedResponse`, and `New` field validation. Standard `testing`, no testify. |
+| `keyring_test.go` | Unit tests for the core client — `Load`/`New`/`InjectEnv` exercised against an `httptest.Server`: happy path, HTTP Basic header, 401/403 → `ErrUnauthorized`, network/timeout/5xx → `ErrUnavailable`, other non-2xx / unparseable body (and 5xx, for compat) → `ErrMalformedResponse`, and `New` field validation. Standard `testing`, no testify. |
 | `go.mod` / `go.sum` | Module definition (Go 1.26); `go.sum` is empty (no deps). |
 | `Devfile.yaml` | The `dev` CLI command map (see below). |
 | `.github/workflows/pr.yml` | PR gate: gofmt check, `go mod verify` + tidy diff, `go build`, `go test -race`. |
@@ -100,8 +100,11 @@ deliberately run with `KEYRING_URL` unset.
   validates that `url`, `accessKeyID`, and `secretAccessKey` are all non-empty (returns a
   descriptive error naming the missing piece and how to supply it). Options are `WithURL` (strips
   trailing slash), `WithCredentials`, `WithTimeout`.
-- **Sentinel errors, wrapped.** `Load` maps transport failures to `ErrUnavailable`, 401/403 to
-  `ErrUnauthorized`, and any other status or unparseable body to `ErrMalformedResponse`, using
+- **Sentinel errors, wrapped.** `Load` maps transport failures and 5xx to `ErrUnavailable`, 401/403
+  to `ErrUnauthorized` (message names only a 4-character prefix of the access key ID via
+  `keyIDHint`, never the secret), and any other status or unparseable body to
+  `ErrMalformedResponse` (5xx also wraps `ErrMalformedResponse`, kept for callers written before
+  v1.2.0). `Get` wraps `ErrNotFound` when the token has no such secret. All use
   `fmt.Errorf("%w: ...", ErrX, ...)` so consumers can `errors.Is`. Preserve this — the README
   documents `errors.Is` handling as part of the contract.
 - **Environment-first precedence for single-key reads.** `Client.Get` (and therefore
@@ -141,16 +144,23 @@ when Keyring is unconfigured, even if the value is right there in the environmen
 tests and CI, where services had started hand-rolling "try Keyring, then fall back to env"
 wrappers. `Resolve` centralises that:
 
-- **`Lookup(ctx, key) (string, bool)`** — resolution order: (1) `os.LookupEnv(key)` when non-empty;
-  (2) if `EnvOnly()` is false, build a client and call `Get`. An unconfigured or unreachable
-  Keyring is **not an error** — it just reports "not found". Never returns an error.
-- **`Resolve(ctx, key) (string, error)`** — `Lookup`, else an error **naming the key** and whether
-  it was env-only.
-- **`MustResolve(key) string`** — `Resolve` with `context.Background()`, panics if absent
-  everywhere. **Prefer this over `MustGet` for service startup**: it succeeds from the environment
+- **`LookupErr(ctx, key) (string, error)`** — resolution order: (1) `os.LookupEnv(key)` when
+  non-empty; (2) if `EnvOnly()` is false, build a client and call `Get`. The error names the key
+  and wraps exactly one cause: `ErrNotFound`+`ErrNotConfigured` (KEYRING_* unset or
+  `KEYRING_SOURCE=env`), `ErrNotFound` (Keyring answered without it), `ErrUnauthorized` (token
+  rejected — e.g. a cycled token, which changes the access key ID too; APL-667),
+  `ErrUnavailable` (unreachable/5xx) or `ErrMalformedResponse`.
+- **`Lookup(ctx, key) (string, bool)`** — `LookupErr` collapsed to found/not-found. An
+  unconfigured, unreachable or rejecting Keyring is **not an error** — it just reports "not
+  found". Never returns an error (signature unchanged for compatibility).
+- **`Resolve(ctx, key) (string, error)`** — same as `LookupErr`. Before v1.2.0 every Keyring
+  failure surfaced as `"X" not found in the environment or Keyring`, which hid a 401 after a
+  token cycle (APL-640/APL-667).
+- **`MustResolve(key) string`** — `Resolve` with `context.Background()`, panics with that
+  classified error. **Prefer this over `MustGet` for service startup**: it succeeds from the environment
   even when Keyring is unavailable (the normal situation in tests/CI).
-- **`ResolveOr(ctx, key, fallback) string`** — `Lookup`, else `fallback`. Never contacts Keyring
-  when the value is already in the environment.
+- **`ResolveOr(ctx, key, fallback) string`** — `Lookup`, else `fallback` (on any failure,
+  including a rejected token). Never contacts Keyring when the value is already in the environment.
 
 ### `KEYRING_SOURCE=env` — the CI/test escape hatch
 
@@ -165,7 +175,7 @@ var is unset.
 | Call | Order | Keyring unreachable is… | On absent |
 |------|-------|-------------------------|-----------|
 | `Get` / `MustGet` / `GetOr` | env first, then Keyring (builds a client) | **an error** (client build or fetch fails) | error / panic / fallback |
-| `Lookup` / `Resolve` / `MustResolve` / `ResolveOr` | env first, then Keyring (unless `KEYRING_SOURCE=env`) | **not an error** | not-found / error / panic / fallback |
+| `Lookup` / `LookupErr` / `Resolve` / `MustResolve` / `ResolveOr` | env first, then Keyring (unless `KEYRING_SOURCE=env`) | **not an error** when the value is in env; otherwise reported as `ErrUnavailable` / `ErrUnauthorized` | not-found / `ErrNotFound` / panic / fallback |
 | `Load` / `MustLoad` | Keyring only (no env fallback) | error / panic | n/a (returns whole map) |
 | `InjectEnv` | Keyring only, writes results into env | error | n/a |
 
@@ -275,7 +285,7 @@ web host yields HTML and an `ErrMalformedResponse`. (The README's `keyring.examp
 - **Never retag or move a published version.** The module proxy caches immutably; consumers may
   already hold the old bytes. Cut a new tag instead.
 - **Preserve the sentinel-error contract.** Consumers `errors.Is` on `ErrUnauthorized` /
-  `ErrUnavailable` / `ErrMalformedResponse`. Don't change what maps to which without updating the
+  `ErrUnavailable` / `ErrMalformedResponse` / `ErrNotFound` / `ErrNotConfigured`. Don't change what maps to which without updating the
   README table and this file.
 - **Preserve env-first precedence** in `Get`/`Lookup` and the `KEYRING_SOURCE=env` short-circuit.
   Tests and CI depend on env winning and on Keyring being skippable — flipping this could make a

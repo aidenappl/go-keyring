@@ -84,7 +84,8 @@ func TestLoad_ErrorMapping(t *testing.T) {
 	}{
 		{name: "unauthorized", status: http.StatusUnauthorized, body: `{}`, wantErr: ErrUnauthorized},
 		{name: "forbidden", status: http.StatusForbidden, body: `{}`, wantErr: ErrUnauthorized},
-		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: ErrMalformedResponse},
+		{name: "server error", status: http.StatusInternalServerError, body: `boom`, wantErr: ErrUnavailable},
+		{name: "server error keeps malformed for compat", status: http.StatusBadGateway, body: `boom`, wantErr: ErrMalformedResponse},
 		{name: "not found status", status: http.StatusNotFound, body: `nope`, wantErr: ErrMalformedResponse},
 		{name: "unparseable body", status: http.StatusOK, body: `this is not json`, wantErr: ErrMalformedResponse},
 	}
