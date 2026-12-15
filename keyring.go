@@ -121,8 +121,11 @@ func (c *Client) Load(ctx context.Context) (map[string]string, error) {
 	case http.StatusOK:
 		// handled below
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, ErrUnauthorized
+		return nil, fmt.Errorf("%w (status %d, access key ID %s)", ErrUnauthorized, resp.StatusCode, keyIDHint(c.accessKeyID))
 	default:
+		if resp.StatusCode >= 500 {
+			return nil, fmt.Errorf("%w: %w: status %d", ErrUnavailable, ErrMalformedResponse, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("%w: unexpected status %d", ErrMalformedResponse, resp.StatusCode)
 	}
 
@@ -207,7 +210,7 @@ func (c *Client) Get(ctx context.Context, key string) (string, error) {
 	}
 	value, ok := secrets[key]
 	if !ok {
-		return "", fmt.Errorf("keyring: secret %q not found", key)
+		return "", fmt.Errorf("%w: secret %q is not granted to this token", ErrNotFound, key)
 	}
 	return value, nil
 }
